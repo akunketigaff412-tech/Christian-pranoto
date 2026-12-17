@@ -1,52 +1,98 @@
-name: Build Android APK
+name: Build Android APK (dari zip)
+
+# Upload file .zip proyek ke root repo (TIDAK perlu diekstrak), lalu workflow ini
+# membongkar, membangun, dan menandatangani APK secara otomatis.
+# Bisa dijalankan manual (Actions > Run workflow) dan memilih zip tertentu.
 
 on:
   push:
     branches: [main]
+    paths: ["*.zip", ".github/workflows/build-android.yml"]
   workflow_dispatch:
+    inputs:
+      zip_name:
+        description: "Nama zip yang dibangun (kosongkan = semua zip di root repo)"
+        required: false
+        default: ""
+
+env:
+  GODOT_VERSION: "4.5-stable"
+  GODOT_DIR: "4.5.stable"
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    container:
-      image: barichello/godot-ci:4.3
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Ekstrak zip otomatis
-        run: |
-          which unzip || (apt-get update && apt-get install -y unzip)
-          ZIP=$(ls *.zip | head -1)
-          echo "Mengekstrak $ZIP"
-          mkdir -p proyek
-          unzip -q "$ZIP" -d proyek
-          P=$(dirname "$(find proyek -name project.godot | head -1)")
-          echo "PROJECT_DIR=$P" >> "$GITHUB_ENV"
-
-      - name: Siapkan template dan keystore debug
-        run: |
-          mkdir -p ~/.local/share/godot/export_templates ~/.config
-          mv /root/.config/godot ~/.config/godot
-          mv /root/.local/share/godot/export_templates/4.3.stable ~/.local/share/godot/export_templates/4.3.stable
-          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android -keystore debug.keystore -storepass android -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
-          mv debug.keystore /root/debug.keystore
-          cd "$PROJECT_DIR"
-          sed -i 's@keystore/debug=".*"@keystore/debug="/root/debug.keystore"@' export_presets.cfg
-          sed -i 's@keystore/debug_user=".*"@keystore/debug_user="androiddebugkey"@' export_presets.cfg
-          sed -i 's@keystore/debug_password=".*"@keystore/debug_password="android"@' export_presets.cfg
-
-      - name: Import proyek
-        run: |
-          cd "$PROJECT_DIR"
-          godot --headless --import || true
-
-      - name: Build APK
-        run: |
-          cd "$PROJECT_DIR"
-          mkdir -p build
-          godot --headless --verbose --export-debug "Android" build/pulau-bertahan.apk
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/setup-java@v4
         with:
-          name: pulau-bertahan-apk
-          path: ${{ env.PROJECT_DIR }}/build/*.apk
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Pasang komponen Android SDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "build-tools;35.0.1" "platforms;android-35" "cmake;3.10.2.4988404" "ndk;28.1.13356709"
+
+      - name: Pasang Godot dan export template
+        run: |
+          set -e
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}"
+          wget -q "$base/Godot_v${GODOT_VERSION}_linux.x86_64.zip" -O godot.zip
+          wget -q "$base/Godot_v${GODOT_VERSION}_export_templates.tpz" -O templates.tpz
+          unzip -q godot.zip
+          sudo mv "Godot_v${GODOT_VERSION}_linux.x86_64" /usr/local/bin/godot
+          mkdir -p "$HOME/.local/share/godot/export_templates" "$HOME/.config/godot"
+          unzip -q templates.tpz -d tpl
+          mv tpl/templates "$HOME/.local/share/godot/export_templates/${GODOT_DIR}"
+          {
+            echo '[gd_resource type="EditorSettings" format=3]'
+            echo
+            echo '[resource]'
+            echo "export/android/android_sdk_path = \"${ANDROID_HOME}\""
+            echo "export/android/java_sdk_path = \"${JAVA_HOME}\""
+          } > "$HOME/.config/godot/editor_settings-4.5.tres"
+
+      - name: Bongkar zip dan bangun APK
+        env:
+          ZIP_NAME: ${{ github.event.inputs.zip_name }}
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -e
+          root="$PWD"
+          mkdir -p "$root/apk_out" "$root/_proj"
+          shopt -s nullglob
+          if [ -n "$ZIP_NAME" ]; then zips=("$ZIP_NAME"); else zips=(./*.zip); fi
+          [ ${#zips[@]} -gt 0 ] || { echo "Tidak ada file .zip di root repo"; exit 1; }
+          for z in "${zips[@]}"; do
+            name=$(basename "${z%.zip}")
+            d="$root/_proj/$name"
+            mkdir -p "$d"
+            unzip -q -o "$z" -d "$d"
+            p=$(find "$d" -name project.godot -not -path '*/.godot/*' | head -1)
+            if [ -z "$p" ]; then echo "Lewati $z: tidak ada project.godot"; continue; fi
+            dir=$(dirname "$p")
+            if [ -n "$KS_B64" ]; then
+              mkdir -p "$dir/keystore"
+              echo "$KS_B64" | base64 -d > "$dir/keystore/pulau-bertahan.keystore"
+              if [ -n "$KS_PASS" ]; then
+                sed -i "s|^keystore/release_password=.*|keystore/release_password=\"$KS_PASS\"|" "$dir/export_presets.cfg"
+              fi
+            fi
+            echo "=== Membangun $name ==="
+            godot --headless --path "$dir" --import || true
+            godot --headless --path "$dir" --export-release "Android" "$root/apk_out/$name.apk"
+          done
+          ls -la "$root/apk_out"
+
+      - name: Unggah APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-pulau-bertahan
+          path: apk_out/*.apk
+          if-no-files-found: error
