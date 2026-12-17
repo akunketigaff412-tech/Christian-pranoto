@@ -1,0 +1,52 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ekstrak zip otomatis
+        run: |
+          which unzip || (apt-get update && apt-get install -y unzip)
+          ZIP=$(ls *.zip | head -1)
+          echo "Mengekstrak $ZIP"
+          mkdir -p proyek
+          unzip -q "$ZIP" -d proyek
+          P=$(dirname "$(find proyek -name project.godot | head -1)")
+          echo "PROJECT_DIR=$P" >> "$GITHUB_ENV"
+
+      - name: Siapkan template dan keystore debug
+        run: |
+          mkdir -p ~/.local/share/godot/export_templates ~/.config
+          mv /root/.config/godot ~/.config/godot
+          mv /root/.local/share/godot/export_templates/4.3.stable ~/.local/share/godot/export_templates/4.3.stable
+          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android -keystore debug.keystore -storepass android -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+          mv debug.keystore /root/debug.keystore
+          cd "$PROJECT_DIR"
+          sed -i 's@keystore/debug=".*"@keystore/debug="/root/debug.keystore"@' export_presets.cfg
+          sed -i 's@keystore/debug_user=".*"@keystore/debug_user="androiddebugkey"@' export_presets.cfg
+          sed -i 's@keystore/debug_password=".*"@keystore/debug_password="android"@' export_presets.cfg
+
+      - name: Import proyek
+        run: |
+          cd "$PROJECT_DIR"
+          godot --headless --import || true
+
+      - name: Build APK
+        run: |
+          cd "$PROJECT_DIR"
+          mkdir -p build
+          godot --headless --verbose --export-debug "Android" build/pulau-bertahan.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pulau-bertahan-apk
+          path: ${{ env.PROJECT_DIR }}/build/*.apk
